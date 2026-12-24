@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import partial
+from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import cast
+from typing import Generic, TypeVar, cast
 
 from aiohttp import web
 
@@ -27,6 +28,8 @@ from kiro_crew.dashboard.state import DashboardState
 from kiro_crew.mcp_gateway.secret_uri import routed_for_secret_reference, secret_reference_keys
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 _SERVICE = web.AppKey("member_capability_service", CapabilityService)
 
@@ -196,15 +199,86 @@ async def save_and_refresh_overlays(save: Callable[[], tuple[dict, dict]]) -> di
     return result
 
 
+def capability_service(request: web.Request) -> CapabilityService:
+    """The one service behind the Capabilities page, made on first use."""
+    service = request.app.get(_SERVICE)
+    if service is None:
+        service = CapabilityService(_catalog, _connections)
+        request.app[_SERVICE] = service
+    return service
+
+
+@dataclass
+class SavedCapabilities(Generic[_T]):
+    """What :func:`save_capabilities` did."""
+
+    #: The page's answer.
+    result: dict
+    #: The reload of the Bot's running workers, or ``None`` when none was started.
+    reload: asyncio.Task[dict[str, str]] | None
+    #: What *read_back* read, or ``None`` when it was not given or could not read.
+    seen: _T | None = None
+
+
+async def save_capabilities(
+    request: web.Request,
+    service: CapabilityService,
+    name: str,
+    body: object,
+    *,
+    audit: dict[str, str],
+    read_back: Callable[[], _T] | None = None,
+) -> SavedCapabilities[_T]:
+    """The page's save of *body* for *name*, with everything that follows it.
+
+    The file is written (with the overlay refresh for a gateway-routed server), the
+    folder watchers are told, a Bot's running workers are reloaded onto the new file
+    (an idle one now, a busy one when its turn ends) and the save is audited with
+    *audit* (``caller``, ``operation``, ``source``, ``resources``). Any other writer of
+    a member's capabilities calls this, so a save means the same thing from everywhere.
+
+    *read_back* is run in the save's own hold of the config lock, so no other save here
+    is between the two. A failed one is ``None``: the save has happened either way.
+    """
+    seen: list[_T] = []
+
+    def _save() -> tuple[dict, dict]:
+        saved = _put_routed(service, name, body)
+        if read_back is not None:
+            try:
+                seen.append(read_back())
+            except Exception as exc:  # noqa: BLE001 - the write is done; its text may quote it
+                logger.warning("A Bot save was not read back: %s", type(exc).__name__)
+        return saved
+
+    result = await save_and_refresh_overlays(_save)
+    await agent_folders.announce_written(request.app["state"])
+    reload = None
+    if result.get("mode") == "mate":
+        # A crewmate that owns its file: its running workers mount
+        # what it approves, so they are reloaded onto the new file
+        # (``crewmate_worker_reload``; a busy one at its turn end).
+        from kiro_crew.dashboard.crewmate_worker_reload import schedule_reload_workers
+
+        reload = schedule_reload_workers(request.app["state"], name)
+    from kiro_crew.sel import sel
+
+    sel().log_api_access(
+        caller=audit["caller"],
+        operation=audit["operation"],
+        outcome="success",
+        source=audit["source"],
+        resources=audit["resources"],
+    )
+    return SavedCapabilities(result, reload, seen[0] if seen else None)
+
+
 async def api_member_capabilities(request: web.Request) -> web.Response:
     operation = "member_capabilities." + request.method.lower()
     denied = await require_owner_dashboard_request(request, operation)
     if denied is not None:
         return denied
-    service = request.app.get(_SERVICE)
-    if service is None:
-        service = CapabilityService(_catalog, _connections)
-        request.app[_SERVICE] = service
+    service = capability_service(request)
     name = agent_route_name(request)
     if name is None:
         return invalid_agent_name_response()
@@ -222,26 +296,19 @@ async def api_member_capabilities(request: web.Request) -> web.Response:
             if request.method == "POST":
                 result = await drained_to_thread(service.preview, name, body)
             else:
-                result = await save_and_refresh_overlays(partial(_put_routed, service, name, body))
-                await agent_folders.announce_written(request.app["state"])
-                if result.get("mode") == "mate":
-                    # A crewmate that owns its file: its running workers mount
-                    # what it approves, so they are reloaded onto the new file
-                    # (``crewmate_worker_reload``; a busy one at its turn end).
-                    from kiro_crew.dashboard.crewmate_worker_reload import (
-                        schedule_reload_workers,
-                    )
-
-                    schedule_reload_workers(request.app["state"], name)
-                from kiro_crew.sel import sel
-
-                sel().log_api_access(
-                    caller="owner",
-                    operation=operation,
-                    outcome="success",
-                    source="dashboard",
-                    resources="member_capabilities",
+                saved: SavedCapabilities[None] = await save_capabilities(
+                    request,
+                    service,
+                    name,
+                    body,
+                    audit={
+                        "caller": "owner",
+                        "operation": operation,
+                        "source": "dashboard",
+                        "resources": "member_capabilities",
+                    },
                 )
+                result = saved.result
         # A preview is proposed state, not a runtime adoption receipt. Disk
         # validation failures must also survive a still-live older provider.
         manager = getattr(request.app.get("state"), "sessions", None)
@@ -310,10 +377,7 @@ async def api_member_capabilities_detach(request: web.Request) -> web.Response:
     denied = await require_owner_dashboard_request(request, operation)
     if denied is not None:
         return denied
-    service = request.app.get(_SERVICE)
-    if service is None:
-        service = CapabilityService(_catalog, _connections)
-        request.app[_SERVICE] = service
+    service = capability_service(request)
     name = agent_route_name(request)
     if name is None:
         return invalid_agent_name_response()
@@ -362,10 +426,7 @@ async def inherited_template_action(
         )
         if inherited is None and publication is None:
             return None
-        service = request.app.get(_SERVICE)
-        if service is None:
-            service = CapabilityService(_catalog, _connections)
-            request.app[_SERVICE] = service
+        service = capability_service(request)
         async with _get_config_lock():
             if action == "reset":
                 await drained_to_thread(service.reset, member, target)

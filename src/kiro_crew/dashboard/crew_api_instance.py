@@ -73,6 +73,7 @@ FEATURES: Final = (
     "chat_cancel",
     "gateway_settings",
     "owner_bot_mcp_servers",
+    "owner_bot_mcp_servers_change",
 )
 #: The features a Crew API route on this gateway serves. A name is added here by the
 #: change that makes the route serve it.
@@ -90,6 +91,7 @@ SERVED_FEATURES: Final[frozenset[str]] = frozenset(
         "mid_turn_question",
         "tool_call_details",
         "owner_bot_mcp_servers",
+        "owner_bot_mcp_servers_change",
     }
 )
 #: The served features only the machine owner's routes give: ``false`` to an app.
@@ -105,6 +107,7 @@ OWNER_FEATURES: Final[frozenset[str]] = frozenset(
         "mid_turn_question",
         "tool_call_details",
         "owner_bot_mcp_servers",
+        "owner_bot_mcp_servers_change",
     }
 )
 
