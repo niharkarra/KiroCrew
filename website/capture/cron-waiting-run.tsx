@@ -12,7 +12,8 @@
  * of the first three; `backoff` is the job list with two failing jobs, one
  * whose failure delay ends while the page is open and one still delayed;
  * `missed` is a paused one-shot whose time passes while the page is open.
- * A fifth, `executions`, is the Executions view filtered to one job.
+ * A fifth, `executions`, is the Executions view filtered to one job. A sixth,
+ * `discard`, is the question asked before typed changes to a saved job are lost.
  *
  * Theme via query string: ?theme=dark|light
  */
@@ -30,6 +31,7 @@ import { ThemeProvider } from '../src/hooks/useTheme'
 import SchedulePage from '../src/pages/SchedulePage'
 import JobLogsView from '../src/components/JobLogsView'
 import ExecutionsView from '../src/components/ExecutionsView'
+import DiscardJobDraftDialog from '../src/components/DiscardJobDraftDialog'
 import '../src/index.css'
 
 const params = new URLSearchParams(location.search)
@@ -116,7 +118,7 @@ function Scene() {
   if (scene === 'executions') {
     return <div className="h-screen bg-bg p-6 text-text"><ExecutionsView job={{ id: 'idle0001', name: 'nightly-digest' }} /></div>
   }
-  return <div data-testid="scene-rows" className="h-screen bg-bg text-text"><SchedulePage /></div>
+  return <div data-testid="scene-rows" className="h-screen bg-bg text-text"><SchedulePage />{scene === 'discard' && <DiscardJobDraftDialog open isEdit onKeep={() => {}} onDiscard={() => {}} />}</div>
 }
 
 initI18n('en')
