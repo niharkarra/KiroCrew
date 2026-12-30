@@ -69,16 +69,20 @@ jobs:
       - name: Put every home in the runner's temp folder
         run: |
           base="$RUNNER_TEMP/tool-bench"
-          mkdir -p "$base/crew" "$base/store" "$base/out"
-          echo "BENCH_BASE=$base" >> "$GITHUB_ENV"
+          mkdir -p "$base/home" "$base/crew" "$base/kiro" "$base/tmp" "$base/store" "$base/out"
+          {
+            echo "BENCH_BASE=$base"
+            echo "KIROCREW_SCRATCH=$base"
+          } >> "$GITHUB_ENV"
 
       - name: Read the pinned embedding-model digest
         id: model
         env:
           HOME: ${{ env.BENCH_BASE }}/home
           KIROCREW_HOME: ${{ env.BENCH_BASE }}/crew
+          KIRO_HOME: ${{ env.BENCH_BASE }}/kiro
+          TMPDIR: ${{ env.BENCH_BASE }}/tmp
         run: |
-          mkdir -p "$BENCH_BASE/home"
           echo "digest=$(base/.venv/bin/python -c 'from kiro_crew import embeddings; print(embeddings._GGUF_SHA256)')" >> "$GITHUB_OUTPUT"
 
       - name: Cache the embedding model
@@ -100,6 +104,8 @@ jobs:
         env:
           HOME: ${{ env.BENCH_BASE }}/home
           KIROCREW_HOME: ${{ env.BENCH_BASE }}/crew
+          KIRO_HOME: ${{ env.BENCH_BASE }}/kiro
+          TMPDIR: ${{ env.BENCH_BASE }}/tmp
           KIROCREW_SKIP_MODEL_DOWNLOAD: ""
         run: base/.venv/bin/python base/test/perf/tool_concurrency/make_store.py --model-only "$BENCH_BASE/store"
 
@@ -108,6 +114,8 @@ jobs:
         env:
           HOME: ${{ env.BENCH_BASE }}/home
           KIROCREW_HOME: ${{ env.BENCH_BASE }}/crew
+          KIRO_HOME: ${{ env.BENCH_BASE }}/kiro
+          TMPDIR: ${{ env.BENCH_BASE }}/tmp
           KIROCREW_SKIP_MODEL_DOWNLOAD: ""
         run: base/.venv/bin/python base/test/perf/tool_concurrency/make_store.py "$BENCH_BASE/store"
 
