@@ -6,8 +6,10 @@ fixture; nothing touches the real ``~/.kiro``.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -154,25 +156,85 @@ async def test_a_failed_sync_for_a_server_no_file_held_forgets_nothing(
 
 
 @pytest.mark.asyncio
-async def test_an_uninstall_refused_at_the_spec_still_forgets_the_server(
-    sandbox: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("error", "removed", "forgotten"),
+    [
+        (mcp_mod.SharedAgentHomeRefused("claimed"), "removed", True),
+        (mcp_mod.SharedAgentHomeRefused("claimed"), "noop", False),
+    ],
+    ids=["refused-after-removal", "refused-nothing-removed"],
+)
+async def test_an_uninstall_stopped_at_the_spec_forgets_only_what_it_removed(
+    sandbox: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    removed: str,
+    forgotten: bool,
 ) -> None:
-    """The purge strips the sources before the rendered spec refuses, so the
-    cleanup forgets the server like any other uninstall."""
+    """A purge that stops after a source scope lost the entry forgets the server; one
+    that removed nothing does not."""
     _write_global(sandbox, {"gone": {"command": "y"}})
     monkeypatch.setattr(mcp_mod, "_get_mcp_lock_sync", contextlib.nullcontext)
     monkeypatch.setattr(
         _shared, "_capability_manager", lambda: MagicMock(**{"available.return_value": False})
     )
 
-    def _refuse(*a: object, **k: object) -> None:
-        raise mcp_mod.SharedAgentHomeRefused("claimed")
+    def _stop(name: str, *, actions: dict, **_k: object) -> None:
+        actions["kirocrew"] = removed
+        raise error
 
-    monkeypatch.setattr(mcp_mod, "_purge_server_config", _refuse)
+    monkeypatch.setattr(mcp_mod, "_purge_server_config", _stop)
     forget = AsyncMock()
     monkeypatch.setattr(mcp_mod, "_forget_owner_servers", forget)
 
-    resp = await mcp_mod.api_mcp_apply(_request({"changes": [{"name": "gone", "uninstall": True}]}))
+    await mcp_mod.api_mcp_apply(_request({"changes": [{"name": "gone", "uninstall": True}]}))
 
-    assert resp.status == 409
-    forget.assert_awaited_once_with(["gone"])
+    if forgotten:
+        forget.assert_awaited_once_with(["gone"])
+    else:
+        forget.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_remove_cancelled_after_its_write_landed_still_forgets_the_server(
+    sandbox: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_global(sandbox, {"srv": {"command": "x"}})
+    monkeypatch.setattr(
+        _shared, "_capability_manager", lambda: MagicMock(**{"available.return_value": False})
+    )
+
+    def _cancelled(*a: object, **k: object) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(mcp_mod, "_sync_mcp_to_agent", _cancelled)
+    forget = AsyncMock()
+    monkeypatch.setattr(mcp_mod, "_forget_owner_servers", forget)
+
+    with pytest.raises(asyncio.CancelledError):
+        await mcp_mod.api_mcp_remove(_request({"name": "srv"}))
+
+    assert "srv" not in _read_global(sandbox)
+    forget.assert_awaited_once_with(["srv"])
+
+
+@pytest.mark.asyncio
+async def test_a_noted_write_is_noted_before_a_cancellation_unwinds() -> None:
+    from kiro_crew.dashboard.handlers import mcp_config_files
+
+    note: list = []
+    started = threading.Event()
+    release = threading.Event()
+
+    def _write() -> str:
+        started.set()
+        release.wait(5)
+        return "removed"
+
+    task = asyncio.ensure_future(mcp_config_files._offload_noted_write(note, _write))
+    assert await asyncio.to_thread(started.wait, 5)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert note == ["removed"]
