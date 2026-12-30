@@ -126,7 +126,6 @@ from kiro_crew.browser_harness.live_hub import (
     LiveHub,
     get_live_hub,
 )
-from kiro_crew.browser_harness.recording import clean_url_cut
 from kiro_crew.browser_harness.relay import CdpError, RelayClosed
 from kiro_crew.browser_harness.supervisor import (
     IPC_LEAF,
@@ -140,6 +139,12 @@ from kiro_crew.dashboard.handlers.browser_op_pin import other_contexts, pin_to_j
 from kiro_crew.dashboard.handlers.browser_own_origins import _own_origins
 from kiro_crew.dashboard.handlers.browser_policy import browse_refusal
 from kiro_crew.dashboard.handlers.browser_session_key import session_key_refusal
+from kiro_crew.dashboard.handlers.browser_tab_move import (
+    POPUP_TITLE_CAP,
+    POPUP_URL_CAP,
+    _refused_for_tab_move,
+    _with_tab_move,
+)
 from kiro_crew.dashboard.handlers.governance_reads import read_permitted
 from kiro_crew.dashboard.state import _normalize_slot_key
 
@@ -750,7 +755,9 @@ def _open_turn(hub: LiveHub, key: str) -> None:
         hub.turn_started(key, uuid.uuid4().hex)
 
 
-async def _bind_target(hub: LiveHub, key: str, supervisor: Any, call: Any = None) -> str:
+async def _bind_target(
+    hub: LiveHub, key: str, supervisor: Any, call: Any = None, *, read_only: bool = False
+) -> str:
     """Make THIS session's own tab its window's current tab before an op runs.
 
     Each chat's window has its own daemon owner (``browser_harness.windows``), so a
@@ -771,6 +778,12 @@ async def _bind_target(hub: LiveHub, key: str, supervisor: Any, call: Any = None
     way the first op opens a new tab rather than keep one from the other side. An
     unreadable setting refuses the op (:class:`session_contexts.IsolationUnknown`).
 
+    A read-only app's session (*read_only*) always binds in a context of its own,
+    whatever the setting says, and that context is bare: marked on the relay before
+    any await, so no seed and no credential refresh fills it, set up once with
+    downloads denied and dialogs dismissed (``session_contexts.prepare_bare``), and its
+    cookies cleared at the first op of each card turn (:func:`_clear_bare_turn`).
+
     The context and its seed live on one relay, and a helper call restarts a dead
     daemon onto a fresh relay (``supervisor.call`` goes through ``ensure()``), on
     which neither exists: the tab would then open in the shared default context with
@@ -781,14 +794,19 @@ async def _bind_target(hub: LiveHub, key: str, supervisor: Any, call: Any = None
     (``BrowserRestarted``).
     """
     call = browser_windows.window_call(supervisor, key, hub) if call is None else call
-    if not session_contexts.per_session():
+    if not read_only and not session_contexts.per_session():
         hub.bind_context(key, "")
         return await _bind(hub, key, supervisor, call, context="")
     relay = (await supervisor.ensure()).relay
     context, fresh_context = await relay.ensure_session_context(key)
+    if read_only:
+        # No await since the context was named: a refresh cannot fill it first.
+        relay.bare_contexts.add(context)
     hub.bind_context(key, context, relay)
     try:
-        if fresh_context:
+        if read_only:
+            await _clear_bare_turn(hub, key, relay, context)
+        elif fresh_context:
             await supervisor.seed_context(relay, context)
         return await _bind(hub, key, supervisor, call, context=context)
     except BaseException:
@@ -797,6 +815,31 @@ async def _bind_target(hub: LiveHub, key: str, supervisor: Any, call: Any = None
             # the next op starts it over rather than read it as settled.
             await relay.dispose_session_context(key)
         raise
+
+
+#: Bare contexts set up (``session_contexts.prepare_bare``): context id -> the card turn
+#: its cookies were last cleared for, ``None`` before the first clear.
+_bare_turns: dict[str, str | None] = {}
+#: Most contexts remembered; the oldest go first (one is set up again if it comes back).
+_BARE_TURNS_CAP = 4096
+
+
+async def _clear_bare_turn(hub: LiveHub, key: str, relay: Any, context: str) -> None:
+    """Set up bare *context* once, and clear its cookies at the first op of each turn.
+
+    Raises when the browser refuses either, so the op does not run in a context that
+    may still hold a sign-in or allow downloads.
+    """
+    sess = hub.get(key)
+    turn = str(getattr(sess, "turn_id", "") or "")
+    if context not in _bare_turns:
+        await session_contexts.prepare_bare(relay, context)
+        _bare_turns[context] = None
+        while len(_bare_turns) > _BARE_TURNS_CAP:
+            del _bare_turns[next(iter(_bare_turns))]
+    if _bare_turns.get(context) != turn:
+        await session_contexts.clear_cookies(relay, context)
+        _bare_turns[context] = turn
 
 
 async def _bind(hub: LiveHub, key: str, supervisor: Any, call: Any, *, context: str) -> str:
@@ -882,11 +925,6 @@ def _live_opener(hub: LiveHub, key: str, relay: Any, target: str, ledgered: set[
         seen.add(opener)
         opener = _opener_of(relay, opener)
     return ""
-
-
-#: Longest popup ``url`` and ``title`` an answer carries (the live hub's caps).
-POPUP_URL_CAP = 2048
-POPUP_TITLE_CAP = 300
 
 
 async def follow_popup(
@@ -991,96 +1029,6 @@ async def _popup_closed_under_op(
             "finished sign-in); ops now run on the tab that opened it. Snapshot it.",
         },
     }
-
-
-#: Ops that act on an element or a point of the current page. A ref or a coordinate
-#: is per document (``e1`` exists on every page), so after the bind moved the chat
-#: onto a different page such an op would hit an unrelated element.
-_PAGE_TARGETED_OPS = frozenset(
-    {
-        "click",
-        "drag",
-        "scroll",
-        "type",
-        "fill",
-        "paste",
-        "press_key",
-        "dispatch_key",
-        "hover",
-        "select_option",
-        "upload",
-        "dialog",
-        "reflex",
-    }
-)
-
-
-#: What each kind of unreported tab move tells the agent.
-_TAB_MOVE_HINTS = {
-    "popup": "a popup window opened and is now the current tab; snapshot it. "
-    "When it closes, ops return to the tab that opened it.",
-    "popup_closed": "the popup window closed; ops now run on the tab that opened it. "
-    "Snapshot it.",
-}
-
-
-def _refused_for_tab_move(
-    hub: LiveHub, key: str, op: str, args: dict[str, Any], *, app: bool = False
-) -> dict[str, Any] | None:
-    """The refusal for a page-targeted op while a tab move is unreported, or ``None``.
-
-    The ref or point the agent sent was read off the page it was on before a popup
-    moved its tab, so it would land on an unrelated element. Ops that do not point
-    into the page (``navigate``, ``snapshot``, unscoped ``read``, ...) run. The Bot
-    and the slot's *app* each have their own pending move, so each is told once and
-    telling one never lifts the other's refusal.
-    """
-    pending = hub.pending_app_tab_move(key) if app else hub.pending_tab_move(key)
-    page_targeted = op in _PAGE_TARGETED_OPS or (op == "read" and args.get("ref") is not None)
-    if not page_targeted or not pending:
-        return None
-    if "popup" in pending:
-        return harness_ops.refusal(
-            "popup_opened",
-            "a popup window opened and is now the current tab; snapshot it before acting",
-        )
-    return harness_ops.refusal(
-        "popup_closed",
-        "the popup closed and ops now run on the tab that opened it; snapshot it before acting",
-    )
-
-
-def _with_tab_move(
-    hub: LiveHub, key: str, answer: Any, *, take: bool = True, html: bool = False
-) -> Any:
-    """Report the unreported tab move on *answer*, success or refusal alike.
-
-    Taking it clears it, so the agent is told exactly once. A non-answer (the
-    person holds the browser, or a claim cut the op short) leaves it pending. With
-    *take* false (an app's op) the app's own pending move is reported and cleared,
-    and the Bot's stays pending, since its next ref would otherwise land on the page
-    it left; the Bot taking its own leaves the app's in place the same way. With
-    *html* (an html ``read``) a notice drops its ``title``, which is page text, and
-    its ``url`` is cut by :func:`~kiro_crew.browser_harness.recording.clean_url_cut`,
-    or dropped at :data:`POPUP_URL_CAP`, where the cut may end inside its user part.
-    """
-    if not isinstance(answer, dict) or answer.get("code") == DENIED_CODE:
-        # A governance deny is shown as fixed text, so the move waits for the next answer.
-        return answer
-    notice = hub.take_tab_move(key) if take else hub.take_app_tab_move(key)
-    if not notice:
-        return answer
-    out = dict(answer)
-    for kind, view in notice.items():
-        if html:
-            view = {
-                k: clean_url_cut(v) if k == "url" else v
-                for k, v in view.items()
-                if k != "title" and (k != "url" or len(v) < POPUP_URL_CAP)
-            }
-        if kind not in out:
-            out[kind] = {**view, "hint": _TAB_MOVE_HINTS[kind]}
-    return out
 
 
 async def follow_current_tab(
@@ -1329,6 +1277,18 @@ async def run_browser_op(
     if bool(agents) and await asyncio.to_thread(agents_deny_browse, session_key, agents):
         _audit(request, "denied", DENIED_CODE)
         return {"error": DENIED_TEXT, "code": DENIED_CODE}, 403
+    key = live_session_key(session_key)
+    # A read-only app's session runs read ops only, whoever approved the call: before
+    # the card, the hold and the browser start, so no answer and no caller lifts it.
+    owner_app = slot_app(state, key)
+    read_only = bool(owner_app) and await asyncio.to_thread(
+        browser_sites.app_browser_read_only, owner_app
+    )
+    if read_only and not browser_sites.read_only_op_allowed(
+        op, args, app_op=isinstance(request, GatewayCaller)
+    ):
+        _audit(request, "denied", browser_sites.READ_ONLY_CODE)
+        return harness_ops.refusal(browser_sites.READ_ONLY_CODE, browser_sites.READ_ONLY_TEXT), 200
     # The shim gates the requested address too, and answers sooner; this copy is the
     # one an in-gateway caller cannot skip. Without it a request to an internal
     # address leaves before the landing check (``_refuse_committed_url``) can refuse.
@@ -1342,7 +1302,6 @@ async def run_browser_op(
         _audit(request, "denied", "url_blocked")
         return harness_ops.refusal("url_blocked", URL_BLOCKED_TEXT), 200
     hub = get_live_hub()
-    key = live_session_key(session_key)
     sites = await slot_sites(state, key, session_key)
     off_site = _off_site_url(op, args, sites) if sites else None
     if off_site is not None:
@@ -1399,6 +1358,7 @@ async def run_browser_op(
             200,
         )
     ctx = build_context(key, supervisor, hub, caller_key=session_key, sites=sites, own_origins=own)
+    ctx.read_only_app = read_only
     # The optional decision-model hooks (``browser.step``), keyed by the caller's own
     # session key -- the identity the gate samples and governance binds on, not the
     # card's slot key. They ask the gate first and run the op exactly as written
@@ -1759,7 +1719,7 @@ async def _bound_op(
         # decides the popups it may follow. Then a popup that opened after the last
         # op's answer is followed, so this op runs on it.
         try:
-            await _bind_target(hub, key, supervisor, ctx.helper)
+            await _bind_target(hub, key, supervisor, ctx.helper, read_only=ctx.read_only_app)
         except (BrowsingDenied, BrowserRestarted, session_contexts.IsolationUnknown):
             raise
         except Exception:
@@ -1767,7 +1727,7 @@ async def _bound_op(
             # stale): bind again, now onto its opener, and the op still runs.
             if not await _bound_popup_gone(hub, key, supervisor):
                 raise
-            await _bind_target(hub, key, supervisor, ctx.helper)
+            await _bind_target(hub, key, supervisor, ctx.helper, read_only=ctx.read_only_app)
         return await follow_popup(hub, key, supervisor, ctx.helper, ctx.url_allowed)
 
     own = _own_origins(request)

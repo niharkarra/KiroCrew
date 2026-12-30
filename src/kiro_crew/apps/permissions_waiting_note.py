@@ -130,7 +130,9 @@ def waiting_entries(
     )
     if sites := held.get(browser_sites.GRANT_FAMILY):
         row = browser_sites.browser_sites_grant_row(name, manifest).get("browserSitesGrant", {})
-        held[browser_sites.GRANT_FAMILY] = [s for s in sites if s in row.get("staged", ())]
+        # A read-only app's entries are stored as ``read-only:<site>``; the row lists sites.
+        plain = (s.removeprefix(browser_sites.READ_ONLY_PREFIX) for s in sites)
+        held[browser_sites.GRANT_FAMILY] = [s for s in plain if s in row.get("staged", ())]
     # Its Crew API row stages nothing while the approvals are unread.
     if held.get(crew_api_grant.GRANT_FAMILY):
         row = crew_api_grant.crew_api_grant_row(name, manifest).get("crewApiGrant", {})
@@ -193,8 +195,10 @@ def approval_unread(name: str, manifest: Any) -> bool:
     if _crew_api_unread(name, manifest):
         return True
     sites = browser_sites.browser_sites_grant_row(name, manifest).get("browserSitesGrant", {})
-    declared = browser_sites.browser_site_grant_entries(manifest.permissions)
-    if set(declared[browser_sites.GRANT_FAMILY]) <= set(sites.get("approved", ())):
+    declared = browser_sites.declared_sites(
+        getattr(manifest.permissions, browser_sites.GRANT_FAMILY, None)
+    )
+    if set(declared) <= set(sites.get("approved", ())):
         return False
     try:
         browser_sites._owner_record(name)

@@ -1899,6 +1899,10 @@ are final by then, a hook that fails or hangs changes neither, and an app that i
 off, uninstalled or untrusted is not called. A host that predates the hook ignores the
 key, so a manifest that declares it still installs there.
 
+### Read-only browsing
+
+From seam level 130, an app that declares `permissions.browserReadOnly: true` (see [manifest-reference.md](manifest-reference.md#permissions)) gets a browser its agent can only read with. Opening a page on your sites, scrolling, reading, `snapshot`, `screenshot`, the waits and listing tabs run; every op that presses, types, picks, uploads, goes back, switches or closes a tab, or runs a script answers `{ok: false, code: "read_only_app"}`, for your agent's `browser` tool and your backend's `ctx.browser` alike, and no approval card is shown for it. The chat's tab has no sign-ins and its cookies are cleared at the start of each turn, so a page that needs a sign-in shows its signed-out view; send the person to the page in their own browser for anything that needs one. Take over, the card's open-in-browser and Open live answer 403 `read_only_app`, and so does every `useBrowserMedia` action but its state read. Sites the owner approves or adds while your app is read-only stay read-only approvals: a version that drops the flag waits for the owner to approve its sites again. Gate on `ctx.sdk_level >= 130` (`APP_SDK_LEVEL` on the page) before you turn the browser on; an older host does not know the flag and would let your agent click on approved sites.
+
 ## Browser Media
 
 `useBrowserMedia(sessionKey, { pollMs })` gives your page play, pause, seek and volume

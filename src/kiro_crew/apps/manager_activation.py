@@ -343,6 +343,10 @@ def enable_app(
                 error_code="grants_manifest_unreadable",
             )
         declared = _declared_grant_entries(grant_source(live))
+        # A read-only app's sites are approved in their read-only form, for that mode only.
+        from kiro_crew.apps.browser_sites import consent_in_grant_form  # noqa: PLC0415
+
+        grants_consent = consent_in_grant_form(live.permissions, grants_consent)
         # Checked in full before anything is written: a refusal stores nothing. Deferred:
         # it reaches crew_oauth, which the MCP listing path must not load.
         from kiro_crew.apps.connection_call_grants import (  # noqa: PLC0415

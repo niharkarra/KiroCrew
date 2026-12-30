@@ -15,6 +15,7 @@ in its context, an ended chat's context is disposed, and under the default
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -676,3 +677,92 @@ async def test_under_shared_a_cdp_command_names_any_context(
     assert _cdp_sent(sup) == [
         {"method": "Storage.getCookies", "params": {"browserContextId": "CTX-1"}}
     ]
+
+
+# --- a read-only app's chat: a bare context of its own --------------------------------
+
+
+@pytest.fixture
+def bare_world(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(browser_ops, "_bare_turns", {})
+
+
+@pytest.mark.parametrize("isolation", ["shared", "unreadable"])
+async def test_a_read_only_chat_gets_a_bare_context_whatever_the_isolation(
+    daemon: tuple[_Daemon, list[Any]],
+    bare_world: None,
+    isolation: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def setting() -> bool:
+        if isolation == "unreadable":
+            raise session_contexts.IsolationUnknown("unreadable")
+        return False
+
+    monkeypatch.setattr(session_contexts, "per_session", setting)
+    sup, sent = daemon
+    hub = live_hub.get_live_hub()
+    assert await browser_ops._bind_target(hub, "chat-a", sup, read_only=True) == "T1"
+    assert sup.opened == [("T1", "CTX-1")]
+    # Never seeded, downloads denied, cookies cleared, all before the first tab.
+    assert sup.seeded == []
+    assert sup.relay.bare_contexts == {"CTX-1"}
+    setup = [
+        (m, p) for m, p in sent if m in ("Browser.setDownloadBehavior", "Storage.clearCookies")
+    ]
+    assert setup == [
+        ("Browser.setDownloadBehavior", {"behavior": "deny", "browserContextId": "CTX-1"}),
+        ("Storage.clearCookies", {"browserContextId": "CTX-1"}),
+    ]
+
+
+async def test_a_read_only_chats_cookies_are_cleared_at_each_turn_and_once_per_turn(
+    daemon: tuple[_Daemon, list[Any]], bare_world: None
+) -> None:
+    sup, sent = daemon
+    hub = live_hub.get_live_hub()
+
+    def clears() -> int:
+        return sum(m == "Storage.clearCookies" for m, _p in sent)
+
+    hub.turn_started("chat-a", "turn-1")
+    await browser_ops._bind_target(hub, "chat-a", sup, read_only=True)
+    await browser_ops._bind_target(hub, "chat-a", sup, read_only=True)
+    assert clears() == 1
+    # A sign-in someone typed into the window by hand does not reach the next turn.
+    hub.turn_started("chat-a", "turn-2")
+    await browser_ops._bind_target(hub, "chat-a", sup, read_only=True)
+    assert clears() == 2
+    assert sum(m == "Browser.setDownloadBehavior" for m, _p in sent) == 1
+
+
+async def test_a_seeded_context_that_turns_read_only_is_set_up_and_its_tabs_watched(
+    daemon: tuple[_Daemon, list[Any]], per_session: None, bare_world: None
+) -> None:
+    sup, sent = daemon
+    hub = live_hub.get_live_hub()
+    assert await browser_ops._bind_target(hub, "chat-a", sup) == "T1"
+    assert sup.seeded == ["CTX-1"]
+    await asyncio.sleep(0)  # the relay's adoption of T1 lands
+    assert await browser_ops._bind_target(hub, "chat-a", sup, read_only=True) == "T1"
+    assert sup.relay.bare_contexts == {"CTX-1"}
+    methods = [m for m, _p in sent]
+    assert "Browser.setDownloadBehavior" in methods and "Storage.clearCookies" in methods
+    assert ("Page.enable", {}) in sent
+
+
+async def test_a_browser_that_refuses_the_setup_runs_no_op_in_the_context(
+    daemon: tuple[_Daemon, list[Any]], bare_world: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sup, _sent = daemon
+    real = sup.relay.send
+
+    async def refuses(method: str, params: Any = None, *a: Any, **kw: Any) -> Any:
+        if method == "Browser.setDownloadBehavior":
+            raise RuntimeError("not supported")
+        return await real(method, params, *a, **kw)
+
+    monkeypatch.setattr(sup.relay, "send", refuses)
+    with pytest.raises(RuntimeError):
+        await browser_ops._bind_target(live_hub.get_live_hub(), "chat-a", sup, read_only=True)
+    assert sup.opened == [] and sup.relay.session_context_ids() == []

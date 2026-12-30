@@ -897,9 +897,10 @@ class HarnessSupervisor:
         key = await self._credential_key(provider)
         if relay is not self._credentials_relay:  # a new browser holds none of them
             self._placed = credentials.PlacedCookies()
-        # One pull for the default context and every open per-chat context: the
-        # whole apply runs under one navigation budget (``NAV_REFRESH_BUDGET_SECS``).
-        contexts = ("", *relay.session_context_ids())
+        # One pull for the default context and every open per-chat context but a read-only
+        # app's (``session_contexts.prepare_bare``), under one ``NAV_REFRESH_BUDGET_SECS``.
+        bare = getattr(relay, "bare_contexts", ())
+        contexts = ("", *(c for c in relay.session_context_ids() if c not in bare))
         self._placed.retain(contexts)
         self._credentials = await credentials.apply(
             relay,
